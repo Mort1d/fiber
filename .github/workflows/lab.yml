@@ -14,8 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        version: [main, fix]
-        round: [1, 2, 3]
+        round: [1, 2, 3, 4, 5, 6, 7, 8]
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
@@ -23,10 +22,19 @@ jobs:
         with: { fetch-depth: 0 }
       - uses: actions/setup-go@v5
         with: { go-version: 1.27.5 }
-      - name: The tests of middleware/timeout, 60 times
+      - name: middleware/timeout, main and the fix on one machine
         run: |
-          if [ "${{ matrix.version }}" = main ]; then mkdir base && git archive $BASE | tar -x -C base && cd base; else rm -rf lab; fi
-          go test -race -c -o t.exe ./middleware/timeout
-          bad=0
-          for i in $(seq 1 60); do (cd middleware/timeout && ../../t.exe -test.count=1 -test.shuffle=on > out.txt 2>&1) || { bad=$((bad+1)); echo "run $i: $(grep -m1 -E '^fatal error|^panic|--- FAIL' middleware/timeout/out.txt)"; }; done
-          echo "${{ matrix.version }}: $bad of 60 runs failed"
+          powershell -NoProfile -Command "(Get-CimInstance Win32_Processor).Name; (Get-CimInstance Win32_OperatingSystem).Version"
+          mkdir base && git archive $BASE | tar -x -C base; rm -rf lab
+          (cd base && go test -race -c -o ../main.exe ./middleware/timeout); go test -race -c -o fix.exe ./middleware/timeout
+          (cd base && go test -c -o ../main-norace.exe ./middleware/timeout); go test -c -o fix-norace.exe ./middleware/timeout
+          root=$PWD
+          for v in main fix main-norace fix-norace; do
+            dir=middleware/timeout; case $v in main*) dir=base/middleware/timeout;; esac
+            bad=0
+            for i in $(seq 1 12); do
+              (cd $dir && "$root/$v.exe" -test.count=1 -test.shuffle=on > "$root/$v-$i.txt" 2>&1) || { bad=$((bad+1)); [ $bad = 1 ] && first="$v-$i.txt"; }
+            done
+            echo "$v: $bad of 12 runs failed"
+            [ $bad = 0 ] || { echo "the first of them:"; grep -vE '^--- PASS|^=== |^    --- PASS|^PASS' "$first" | cut -c1-240 | head -150; }
+          done

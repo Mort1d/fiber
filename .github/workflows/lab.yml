@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        round: [1, 2, 3, 4, 5, 6, 7, 8]
+        round: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
@@ -27,14 +27,13 @@ jobs:
           powershell -NoProfile -Command "(Get-CimInstance Win32_Processor).Name; (Get-CimInstance Win32_OperatingSystem).Version"
           mkdir base && git archive $BASE | tar -x -C base; rm -rf lab
           (cd base && go test -race -c -o ../main.exe ./middleware/timeout); go test -race -c -o fix.exe ./middleware/timeout
-          (cd base && go test -c -o ../main-norace.exe ./middleware/timeout); go test -c -o fix-norace.exe ./middleware/timeout
           root=$PWD
-          for v in main fix main-norace fix-norace; do
+          for v in main fix main fix; do
             dir=middleware/timeout; case $v in main*) dir=base/middleware/timeout;; esac
             bad=0
-            for i in $(seq 1 12); do
+            for i in $(seq 1 4); do
               (cd $dir && "$root/$v.exe" -test.count=1 -test.shuffle=on > "$root/$v-$i.txt" 2>&1) || { bad=$((bad+1)); [ $bad = 1 ] && first="$v-$i.txt"; }
             done
-            echo "$v: $bad of 12 runs failed"
+            echo "$v: $bad of 4 runs failed"
             [ $bad = 0 ] || { echo "the first of them:"; grep -vE '^--- PASS|^=== |^    --- PASS|^PASS' "$first" | cut -c1-240 | head -150; }
           done

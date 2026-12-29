@@ -1,0 +1,64 @@
+package fiber
+
+import (
+	"bufio"
+	"net"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/valyala/fasthttp/fasthttputil"
+)
+
+// A whole request through the server, over an in-memory connection.
+func Benchmark_Lab_Serve(b *testing.B) {
+	post := "POST / HTTP/1.1\r\nHost: a.test\r\nContent-Length: 100\r\n\r\n" + strings.Repeat("a", 100)
+	chunked := "POST / HTTP/1.1\r\nHost: a.test\r\nTransfer-Encoding: chunked\r\n\r\n64\r\n" + strings.Repeat("a", 100) + "\r\n0\r\n\r\n"
+	for name, raw := range map[string]string{
+		"get":  "GET / HTTP/1.1\r\nHost: a.test\r\n\r\n",
+		"post": post,
+		// with StreamRequestBody
+		"streamed-get":            "GET / HTTP/1.1\r\nHost: a.test\r\n\r\n",
+		"streamed-post-read":      post,
+		"streamed-post-unread":    post,
+		"streamed-chunked-read":   chunked,
+		"streamed-chunked-unread": chunked,
+	} {
+		b.Run(name, func(b *testing.B) {
+			app := New(Config{StreamRequestBody: strings.HasPrefix(name, "streamed")})
+			read := strings.HasSuffix(name, "-read")
+			app.All("/", func(c Ctx) error {
+				if read {
+					c.Body()
+				}
+				return c.SendString("ok")
+			})
+			ln := fasthttputil.NewInmemoryListener()
+			go app.Listener(ln, ListenConfig{DisableStartupMessage: true})
+			var conn net.Conn
+			for range 100 {
+				if conn, _ = ln.Dial(); conn != nil {
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			br, req := bufio.NewReader(conn), []byte(raw)
+			b.ReportAllocs()
+			for b.Loop() {
+				conn.Write(req)
+				for {
+					l, err := br.ReadSlice('\n')
+					if err != nil {
+						b.Fatal(err)
+					}
+					if len(l) == 2 {
+						break
+					}
+				}
+				br.Discard(2)
+			}
+			conn.Close()
+			app.Shutdown()
+		})
+	}
+}

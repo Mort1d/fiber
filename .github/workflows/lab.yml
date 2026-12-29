@@ -8,7 +8,7 @@ concurrency:
   group: lab-${{ github.ref }}
   cancel-in-progress: true
 env:
-  BASE: c22388781ff713c23eb0fa4ad17a86acb665f677 # main
+  BASE: 2d140ecb89bb66896f1acbd6dc21fad4f0695e3c # main
 defaults:
   run:
     shell: bash
@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-latest, macos-15-intel]
+        os: [ubuntu-24.04, windows-latest, macos-15]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -101,7 +101,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-latest, macos-15-intel]
+        os: [ubuntu-24.04, windows-latest, macos-15]
         go: [1.27.x]
         include:
           - { os: ubuntu-24.04, go: 1.26.x }

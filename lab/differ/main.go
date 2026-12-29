@@ -69,6 +69,12 @@ func app(cfg fiber.Config) *fiber.App {
 			return c.SendStatus(200)
 		},
 	}
+	a.Use(func(c fiber.Ctx) error { // the target of CONNECT is no path
+		if f := h[c.Get("X-Handler")]; f != nil && c.Method() == fiber.MethodConnect {
+			return f(c)
+		}
+		return c.Next()
+	})
 	for name, f := range h {
 		a.All("/"+name, f)
 	}
@@ -150,6 +156,10 @@ func main() {
 				body := bytes.Repeat([]byte("a"), size)
 				kind := ""
 				head := fmt.Sprintf("%s /%s HTTP/%s\r\nHost: a.test\r\n%s", method, name, version, conn)
+				if r.IntN(12) == 0 {
+					method = "CONNECT"
+					head = fmt.Sprintf("CONNECT a.test:443 HTTP/%s\r\nHost: a.test:443\r\nX-Handler: %s\r\n%s", version, name, conn)
+				}
 				if name == "form" && r.IntN(2) == 0 {
 					body = []byte("--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"x\"\r\n\r\n" + string(body) + "\r\n--b--\r\n" + strings.Repeat("e", r.IntN(3)*4000))
 					head += "Content-Type: multipart/form-data; boundary=b\r\n"

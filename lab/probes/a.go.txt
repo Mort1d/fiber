@@ -1,0 +1,184 @@
+// Command early asks an app with StreamRequestBody in many ways whether an answer reaches a client that is still sending.
+package main
+
+import (
+	"bufio"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/middleware/recover"
+	"github.com/gofiber/fiber/v3/middleware/timeout"
+)
+
+const big = 16 << 20
+
+func app(cfg fiber.Config) *fiber.App {
+	cfg.StreamRequestBody = true
+	a := fiber.New(cfg)
+	a.Use(recover.New())
+	a.Post("/401", func(c fiber.Ctx) error { return c.Status(401).SendString("no token") })
+	a.Post("/413", func(c fiber.Ctx) error { // over BodyLimit
+		if _, err := c.FormFile("file"); err != nil {
+			return err
+		}
+		return c.SendString("ok")
+	})
+	a.Post("/part", func(c fiber.Ctx) error { // reads the first MiB, as a check of the file type does
+		_, err := io.CopyN(io.Discard, c.Request().BodyStream(), 1<<20)
+		if err != nil {
+			return err
+		}
+		return c.Status(400).SendString("not a picture")
+	})
+	a.Post("/panic", func(fiber.Ctx) error { panic("boom") })
+	a.Post("/all", func(c fiber.Ctx) error {
+		n, err := io.Copy(io.Discard, c.Request().BodyStream())
+		if err != nil {
+			return err
+		}
+		return c.SendString(fmt.Sprint("read ", n))
+	})
+	a.Post("/echo", func(c fiber.Ctx) error { // hands the stream on to the response
+		return c.SendStream(io.LimitReader(c.Request().BodyStream(), 1000))
+	})
+	a.Post("/slow", timeout.New(func(c fiber.Ctx) error { time.Sleep(300 * time.Millisecond); return nil }, timeout.Config{Timeout: 50 * time.Millisecond}))
+	a.Get("/", func(c fiber.Ctx) error { return c.SendString("next") })
+	return a
+}
+
+func serve(a *fiber.App) string {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		panic(err)
+	}
+	go a.Listener(ln, fiber.ListenConfig{DisableStartupMessage: true})
+	time.Sleep(100 * time.Millisecond)
+	return ln.Addr().String()
+}
+
+var part = []byte(strings.Repeat("a", 32<<10))
+
+// send writes a whole request, as a browser does before it reads.
+func send(c net.Conn, path string, size int, chunked bool) error {
+	head := "POST " + path + " HTTP/1.1\r\nHost: a.test\r\nContent-Type: multipart/form-data; boundary=x\r\n"
+	if chunked {
+		if _, err := io.WriteString(c, head+"Transfer-Encoding: chunked\r\n\r\n"); err != nil {
+			return err
+		}
+		for sent := 0; sent < size; sent += len(part) {
+			if _, err := fmt.Fprintf(c, "%x\r\n%s\r\n", len(part), part); err != nil {
+				return err
+			}
+		}
+		_, err := io.WriteString(c, "0\r\n\r\n")
+		return err
+	}
+	if _, err := fmt.Fprintf(c, "%sContent-Length: %d\r\n\r\n", head, size); err != nil {
+		return err
+	}
+	for sent := 0; sent < size; sent += len(part) {
+		if _, err := c.Write(part[:min(len(part), size-sent)]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// try uploads and reads the answer; then it sends the next request on the same connection if that stays open.
+func try(addr, path string, size int, chunked bool) string {
+	c, err := net.Dial("tcp4", addr)
+	if err != nil {
+		return "dial"
+	}
+	defer c.Close()
+	c.SetDeadline(time.Now().Add(15 * time.Second))
+	if err := send(c, path, size, chunked); err != nil {
+		return "LOST"
+	}
+	br := bufio.NewReader(c)
+	resp, err := http.ReadResponse(br, nil)
+	if err != nil {
+		return "LOST"
+	}
+	b, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return "LOST"
+	}
+	got := fmt.Sprintf("%d %.24q", resp.StatusCode, b)
+	if resp.Close {
+		return got + " close"
+	}
+	if _, err := io.WriteString(c, "GET / HTTP/1.1\r\nHost: a.test\r\n\r\n"); err != nil {
+		return got + " NEXT REQUEST LOST"
+	}
+	next, err := http.ReadResponse(br, nil)
+	if err != nil {
+		return got + " NEXT REQUEST LOST"
+	}
+	if b, _ := io.ReadAll(next.Body); next.StatusCode != 200 || string(b) != "next" {
+		return got + fmt.Sprintf(" NEXT REQUEST GOT %d", next.StatusCode)
+	}
+	return got + " keep-alive"
+}
+
+func main() {
+	n := flag.Int("n", 10, "")
+	flag.Parse()
+	type key struct{ name string }
+	var mu sync.Mutex
+	res, order := map[string]map[string]int{}, []string{}
+	var wg sync.WaitGroup
+	addr := serve(app(fiber.Config{}))
+	perIP := app(fiber.Config{})
+	perIP.Server().MaxConnsPerIP = 1000
+	perIPAddr := serve(perIP)
+	noKeep := serve(app(fiber.Config{DisableKeepalive: true}))
+	sem := make(chan struct{}, 8)
+	run := func(name, addr, path string, size int, chunked bool) {
+		order = append(order, name)
+		res[name] = map[string]int{}
+		for range *n {
+			wg.Go(func() {
+				sem <- struct{}{}
+				got := try(addr, path, size, chunked)
+				<-sem
+				mu.Lock()
+				res[name][got]++
+				mu.Unlock()
+			})
+		}
+	}
+	for _, p := range []string{"/401", "/413", "/part", "/panic", "/all", "/echo", "/slow"} {
+		run(p+" 16 MiB", addr, p, big, false)
+		run(p+" 16 MiB chunked", addr, p, big, true)
+	}
+	for _, p := range []string{"/401", "/all"} {
+		run(p+" 100 KiB", addr, p, 100<<10, false)
+		run(p+" 100 KiB chunked", addr, p, 100<<10, true)
+		run(p+" 16 MiB, MaxConnsPerIP", perIPAddr, p, big, false)
+		run(p+" 100 KiB, DisableKeepalive", noKeep, p, 100<<10, false)
+		run(p+" 16 MiB, DisableKeepalive", noKeep, p, big, false)
+	}
+	run("/401 no body", addr, "/401", 0, false)
+	wg.Wait()
+	for _, name := range order {
+		var out []string
+		for k, v := range res[name] {
+			out = append(out, fmt.Sprintf("%d× %s", v, k))
+		}
+		sort.Strings(out)
+		fmt.Printf("%-32s %s\n", name, strings.Join(out, ", "))
+	}
+	_ = errors.New
+	os.Exit(0)
+}

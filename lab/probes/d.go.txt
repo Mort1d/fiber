@@ -1,0 +1,106 @@
+// BodyLimit below 8 KiB: fasthttp reads only up to the limit before the handler, so some of a small body can be left.
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gofiber/fiber/v3"
+)
+
+const tries = 200
+
+func main() {
+	app := fiber.New(fiber.Config{StreamRequestBody: true, BodyLimit: 1024})
+	app.Post("/", func(c fiber.Ctx) error { return c.Status(401).SendString("who are you?") })
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		panic(err)
+	}
+	go func() { _ = app.Listener(ln, fiber.ListenConfig{DisableStartupMessage: true}) }()
+	time.Sleep(100 * time.Millisecond)
+	addr := ln.Addr().String()
+
+	raw := func(size int, pause, wait time.Duration) string {
+		c, err := net.Dial("tcp4", addr)
+		if err != nil {
+			return "dial: " + err.Error()
+		}
+		defer c.Close()
+		_ = c.SetDeadline(time.Now().Add(10 * time.Second))
+		head := fmt.Sprintf("POST / HTTP/1.1\r\nHost: a.test\r\nConnection: close\r\nContent-Length: %d\r\n\r\n", size)
+		body := strings.Repeat("a", size)
+		first, second := head+body, ""
+		if pause > 0 {
+			first, second = head+body[:size/2], body[size/2:]
+		}
+		if _, err := io.WriteString(c, first); err != nil {
+			return "write: reset"
+		}
+		if pause > 0 {
+			time.Sleep(pause)
+			if _, err := io.WriteString(c, second); err != nil {
+				return "write: reset"
+			}
+		}
+		time.Sleep(wait)
+		resp, err := http.ReadResponse(bufio.NewReader(c), nil)
+		if err != nil {
+			return "read: reset"
+		}
+		b, err := io.ReadAll(resp.Body)
+		if err != nil || string(b) != "who are you?" {
+			return "body: cut"
+		}
+		return fmt.Sprint(resp.StatusCode)
+	}
+	client := func(size int) string {
+		req, _ := http.NewRequest("POST", "http://"+addr+"/", bytes.NewReader(bytes.Repeat([]byte("a"), size)))
+		req.Close = true
+		resp, err := (&http.Client{Transport: &http.Transport{}}).Do(req)
+		if err != nil {
+			return "error"
+		}
+		defer resp.Body.Close()
+		if _, err := io.ReadAll(resp.Body); err != nil {
+			return "body: cut"
+		}
+		return fmt.Sprint(resp.StatusCode)
+	}
+
+	for _, size := range []int{1000, 2000, 5000, 8000, 8192, 8193} {
+		for _, k := range []struct {
+			name string
+			do   func() string
+		}{
+			{"reads 20 ms later", func() string { return raw(size, 0, 20*time.Millisecond) }},
+			{"sends in two parts", func() string { return raw(size, 20*time.Millisecond, 0) }},
+			{"net/http", func() string { return client(size) }},
+		} {
+			var mu sync.Mutex
+			var wg sync.WaitGroup
+			got, slots := map[string]int{}, make(chan struct{}, 16)
+			start := time.Now()
+			for range tries {
+				wg.Add(1)
+				slots <- struct{}{}
+				go func() {
+					defer func() { <-slots; wg.Done() }()
+					r := k.do()
+					mu.Lock()
+					got[r]++
+					mu.Unlock()
+				}()
+			}
+			wg.Wait()
+			fmt.Printf("%d bytes, %s: got the answer %d of %d %v %.1fs\n", size, k.name, got["401"], tries, got, time.Since(start).Seconds())
+		}
+	}
+}

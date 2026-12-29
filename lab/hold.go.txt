@@ -1,0 +1,109 @@
+// Command hold measures how long the server keeps a connection whose request it has read whole, while the client stays
+// silent and does not close it.
+package main
+
+import (
+	"bufio"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gofiber/fiber/v3"
+	"github.com/valyala/fasthttp"
+)
+
+func main() {
+	handlers := map[string]any{
+		"BodyStream":    func(c fiber.Ctx) error { _, err := io.Copy(io.Discard, c.BodyStream()); return err },
+		"Body":          func(c fiber.Ctx) error { return c.SendString(fmt.Sprint(len(c.Body()))) },
+		"MultipartForm": func(c fiber.Ctx) error { f, err := c.MultipartForm(); if err != nil { return err }; return c.SendString(fmt.Sprint(len(f.File))) },
+		"FormFile":      func(c fiber.Ctx) error { f, err := c.FormFile("f"); if err != nil { return err }; return c.SendString(fmt.Sprint(f.Size)) },
+		"Request.Body":  func(c fiber.Ctx) error { return c.SendString(fmt.Sprint(len(c.Request().Body()))) },
+		"PostBody":      fasthttp.RequestHandler(func(c *fasthttp.RequestCtx) { fmt.Fprint(c, len(c.PostBody())) }),
+		"net-http":      func(w http.ResponseWriter, r *http.Request) { n, _ := io.Copy(io.Discard, r.Body); fmt.Fprint(w, n) },
+		"stream answer": func(c fiber.Ctx) error {
+			n := len(c.Request().Body())
+			return c.SendStream(struct{ io.Reader }{strings.NewReader(fmt.Sprint(n))})
+		},
+		"echo": func(c fiber.Ctx) error { return c.SendStream(c.BodyStream()) },
+	}
+	names := []string{}
+	for n := range handlers {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	form := "--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"x\"\r\n\r\n" + strings.Repeat("a", 9000) + "\r\n--b--\r\n"
+	type server struct {
+		name string
+		cfg  fiber.Config
+		per  int
+	}
+	servers := []server{{"plain", fiber.Config{}, 0}, {"DisableKeepalive", fiber.Config{DisableKeepalive: true}, 0}, {"MaxConnsPerIP", fiber.Config{}, 1000}}
+	kinds := []string{"declared, close", "chunked, close", "chunked, HTTP/1.1"}
+	out := make(map[string]string)
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for _, s := range servers {
+		cfg := s.cfg
+		cfg.StreamRequestBody = true
+		for _, name := range names {
+			for _, kind := range kinds {
+				if kind == "chunked, HTTP/1.1" && !cfg.DisableKeepalive {
+					continue // the connection stays open
+				}
+				wg.Go(func() {
+					app := fiber.New(cfg)
+					app.Server().MaxConnsPerIP = s.per
+					app.Post("/", handlers[name])
+					ln, err := net.Listen("tcp4", "127.0.0.1:0")
+					if err != nil {
+						panic(err)
+					}
+					go app.Listener(ln, fiber.ListenConfig{DisableStartupMessage: true})
+					c, err := net.Dial("tcp4", ln.Addr().String())
+					if err != nil {
+						panic(err)
+					}
+					head := "POST / HTTP/1.1\r\nHost: a.test\r\nContent-Type: multipart/form-data; boundary=b\r\n"
+					if strings.Contains(kind, "close") {
+						head += "Connection: close\r\n"
+					}
+					if strings.Contains(kind, "chunked") {
+						io.WriteString(c, head+fmt.Sprintf("Transfer-Encoding: chunked\r\n\r\n%x\r\n%s\r\n0\r\n\r\n", len(form), form))
+					} else {
+						io.WriteString(c, head+fmt.Sprintf("Content-Length: %d\r\n\r\n%s", len(form), form))
+					}
+					resp, err := http.ReadResponse(bufio.NewReader(c), nil)
+					if err != nil {
+						fmt.Println(s.name, name, kind, "lost:", err)
+						return
+					}
+					start := time.Now()
+					for time.Since(start) < 8*time.Second && app.Server().GetOpenConnectionsCount() > 0 {
+						time.Sleep(5 * time.Millisecond)
+					}
+					mu.Lock()
+					out[s.name+"|"+name+"|"+kind] = fmt.Sprintf("%d %.1f", resp.StatusCode, time.Since(start).Seconds())
+					mu.Unlock()
+				})
+			}
+		}
+	}
+	wg.Wait()
+	for _, s := range servers {
+		for _, name := range names {
+			line := fmt.Sprintf("%-17s %-14s", s.name, name)
+			for _, kind := range kinds {
+				if v, ok := out[s.name+"|"+name+"|"+kind]; ok {
+					line += fmt.Sprintf("  %s: %s s", kind, v)
+				}
+			}
+			fmt.Println(line)
+		}
+	}
+}

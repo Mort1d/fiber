@@ -1,0 +1,88 @@
+// Command notcovered checks each claim of the description about answers that still get lost.
+package main
+
+import (
+	"bufio"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/middleware/timeout"
+	"github.com/valyala/fasthttp"
+)
+
+func main() {
+	newApp := func(cfg fiber.Config) *fiber.App {
+		cfg.StreamRequestBody = true
+		a := fiber.New(cfg)
+		text := func(c fiber.Ctx) error { return c.Status(401).SendString("no token") }
+		stream := func(c fiber.Ctx) error {
+			return c.Status(401).SendStream(struct{ io.Reader }{strings.NewReader("no token")})
+		}
+		a.Post("/text", text)
+		a.Post("/stream", stream)
+		a.Post("/off-text", func(c fiber.Ctx) error { c.Request().ResetBody(); return text(c) })
+		a.Post("/off-stream", func(c fiber.Ctx) error { c.Request().ResetBody(); return stream(c) })
+		a.Post("/timeout.New", timeout.New(func(c fiber.Ctx) error { time.Sleep(200 * time.Millisecond); return nil }, timeout.Config{Timeout: 20 * time.Millisecond}))
+		a.Post("/TimeoutHandler", fasthttp.TimeoutHandler(func(*fasthttp.RequestCtx) { time.Sleep(200 * time.Millisecond) }, 20*time.Millisecond, "late"))
+		a.Post("/End", func(c fiber.Ctx) error { c.Status(401); c.SendString("no token"); return c.End() })
+		return a
+	}
+	serve := func(a *fiber.App) string {
+		ln, _ := net.Listen("tcp4", "127.0.0.1:0")
+		go a.Listener(ln, fiber.ListenConfig{DisableStartupMessage: true})
+		return ln.Addr().String()
+	}
+	perIP := newApp(fiber.Config{})
+	perIP.Server().MaxConnsPerIP = 100
+	servers := []struct{ name, addr string }{{"plain", serve(newApp(fiber.Config{}))}, {"MaxConnsPerIP", serve(perIP)}, {"GETOnly", serve(newApp(fiber.Config{GETOnly: true}))}}
+	time.Sleep(200 * time.Millisecond)
+	part := strings.Repeat("a", 32<<10)
+	for _, s := range servers {
+		for _, path := range []string{"/text", "/stream", "/off-text", "/off-stream", "/timeout.New", "/TimeoutHandler", "/End"} {
+			if s.name == "GETOnly" && path != "/text" || s.name == "MaxConnsPerIP" && strings.ContainsAny(path, "TE.") {
+				continue
+			}
+			out := fmt.Sprintf("%-14s %-16s", s.name, path)
+			for _, kind := range []string{"declared", "chunked", "declared, close", "chunked, close"} {
+				chunked, closes := strings.HasPrefix(kind, "chunked"), ""
+				if strings.HasSuffix(kind, "close") {
+					closes = "Connection: close\r\n"
+				}
+				got := 0
+				for range 10 {
+					c, err := net.Dial("tcp4", s.addr)
+					if err != nil {
+						continue
+					}
+					c.SetDeadline(time.Now().Add(10 * time.Second))
+					head, a, b, end := "Content-Length: 16777216\r\n\r\n", "", "", ""
+					if chunked {
+						head, a, b, end = "Transfer-Encoding: chunked\r\n\r\n", "8000\r\n", "\r\n", "0\r\n\r\n"
+					}
+					io.WriteString(c, "POST "+path+" HTTP/1.1\r\nHost: a.test\r\n"+closes+head)
+					for range 512 {
+						if _, err = io.WriteString(c, a+part+b); err != nil {
+							break
+						}
+					}
+					io.WriteString(c, end)
+					if err == nil {
+						if resp, err := http.ReadResponse(bufio.NewReader(c), nil); err == nil {
+							if _, err := io.ReadAll(resp.Body); err == nil {
+								got++
+							}
+						}
+					}
+					c.Close()
+				}
+				out += fmt.Sprintf("  %s: %2d of 10", kind, got)
+			}
+			fmt.Println(out)
+		}
+	}
+}

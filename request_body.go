@@ -37,12 +37,14 @@ type bodyLimitKey struct{}
 // refusedBodyKey is the user value that holds the refusedBody of a request.
 type refusedBodyKey struct{}
 
-// refusedBody reads on after a body over the limit was refused, as the client usually still sends it. Closing the
-// connection at once would reset it, and most clients then report the reset and not the answer (RFC 9112 Section 9.6).
+// refusedBody reads on after a body over the limit was refused, or a handler has left some of a streamed one, as the
+// client usually still sends it. Closing the connection at once would reset it, and most clients then report the reset
+// and not the answer (RFC 9112 Section 9.6).
 type refusedBody struct {
-	conn  net.Conn
-	stop  <-chan struct{} // closed when the server shuts down, which waits for the connection
-	limit time.Duration
+	fctx   *fasthttp.RequestCtx
+	upload io.Reader       // the streamed body, unless a handler has taken it off the request
+	stop   <-chan struct{} // closed when the server shuts down, which waits for the connection
+	limit  time.Duration
 }
 
 // hookRequestBody has the server hand over each request body as a stream, which readBody reads into memory before the
@@ -52,15 +54,21 @@ type refusedBody struct {
 // ErrorHandler of the application are kept.
 //
 // Like hookHeaderReceived, it wraps what is set right before the server serves and leaves its own hooks alone. A server
-// that streams already does so for the app, by Config.StreamRequestBody or its own setting. The caller holds app.mutex.
+// that streams already does so for the app, by Config.StreamRequestBody or its own setting: see hookStreamedBody. The
+// caller holds app.mutex.
 func (app *App) hookRequestBody() {
 	server := app.server
-	if server == nil || (server.StreamRequestBody && !app.readsBody) {
+	if server == nil {
+		return
+	}
+	if server.StreamRequestBody && !app.readsBody {
+		app.hookStreamedBody()
 		return
 	}
 	if !app.readsBody {
 		app.readsBody = true
 		server.StreamRequestBody = true
+		app.bodyHook = nil // that of hookStreamedBody, if the server streamed for the app at an earlier start
 	}
 	if !sameFunc(server.Handler, app.bodyHook) {
 		handler := server.Handler
@@ -83,6 +91,27 @@ func (app *App) hookRequestBody() {
 		}
 		server.ErrorHandler = app.errorHook
 	}
+}
+
+// hookStreamedBody has the server read on after a handler that has left some of a streamed body unread. fasthttp reads
+// the rest itself if that is no more than 256 KiB, and closes the connection otherwise.
+func (app *App) hookStreamedBody() {
+	handler := app.server.Handler
+	if sameFunc(handler, app.bodyHook) {
+		return
+	}
+	app.bodyHook = func(fctx *fasthttp.RequestCtx) {
+		upload, size := uploadOf(&fctx.Request)
+		handler(fctx)
+		// fasthttp answers a request that timed out on another RequestCtx, and hands over a hijacked connection.
+		if fctx.LastTimeoutErrorResponse() == nil && !fctx.Hijacked() && uploadLeft(fctx, upload, size) {
+			if !fctx.Request.IsBodyStream() {
+				upload = nil
+			}
+			app.refuseRest(fctx, upload)
+		}
+	}
+	app.server.Handler = app.bodyHook
 }
 
 // limitBody prepares a request whose header has arrived for readBody. config is what the HeaderReceived callback of the
@@ -195,25 +224,45 @@ func (app *App) refuseBody(fctx *fasthttp.RequestCtx, err error) {
 	if test, ok := conn.(*testConn); ok {
 		test.refuse(err)
 	} else if errors.Is(err, fasthttp.ErrBodyTooLarge) {
-		body := &refusedBody{conn: conn, stop: requesthold.ShutdownOf(fctx, app), limit: refusedBodyTime}
-		if timeout := app.server.ReadTimeout; timeout > 0 {
-			body.limit = min(body.limit, timeout)
-		}
-		fctx.SetUserValue(refusedBodyKey{}, body)
+		app.refuseRest(fctx, nil)
 	}
 }
 
+// refuseRest has what is left of a body dropped once the answer was sent. upload is the body if it is on the request.
+func (app *App) refuseRest(fctx *fasthttp.RequestCtx, upload io.Reader) {
+	body := &refusedBody{fctx: fctx, upload: upload, stop: requesthold.ShutdownOf(fctx, app), limit: refusedBodyTime}
+	if timeout := app.server.ReadTimeout; timeout > 0 {
+		body.limit = min(body.limit, timeout)
+	}
+	fctx.SetUserValue(refusedBodyKey{}, body)
+}
+
 // Close closes the server's side of the connection, if it can, then drops what arrives until the client closes its own.
-// fasthttp calls it when it resets the request, after the answer was sent and before it closes the connection.
+// fasthttp calls it when it resets the request, after the answer was sent and before it closes the connection. If that
+// stays open, nothing is left to drop: fasthttp has read the rest itself, and taken the stream off the request.
 func (b *refusedBody) Close() error {
+	conn, last := b.fctx.Conn(), b.fctx.Response.ConnectionClose()
+	if !b.fctx.Request.IsBodyStream() && (b.upload != nil || !last) {
+		return nil
+	}
 	start := time.Now() // CloseWrite counts too: over TLS, it waits up to five seconds for a client that does not read
 	var err error
-	if half, ok := b.conn.(interface{ CloseWrite() error }); ok {
+	if half, ok := conn.(interface{ CloseWrite() error }); ok {
 		err = half.CloseWrite()
-	} else if _, ok := b.conn.LocalAddr().(*net.TCPAddr); !ok {
-		return nil // likely in memory, where nothing is reset; TCP in a wrapper, as with MaxConnsPerIP, goes on
+	} else if _, ok := conn.LocalAddr().(*net.TCPAddr); !ok || !last {
+		// Likely in memory, where nothing is reset. TCP in a wrapper, as with MaxConnsPerIP, goes on, but only after an
+		// answer with "Connection: close". Without one, the client would send its next request on this connection.
+		return nil
 	}
-	dropRest(underlyingConn(b.conn), b.limit-time.Since(start), refusedBodyIdle, b.stop) // no need to decrypt it
+	conn = underlyingConn(conn) // no need to decrypt what is dropped
+	if b.upload != nil && conn.SetReadDeadline(start) == nil {
+		// All of the body may have arrived, or even been read, which uploadLeft cannot always tell. As the deadline is
+		// over, this only reads what the server has already taken from the connection.
+		if _, readErr := io.Copy(io.Discard, b.upload); readErr == nil {
+			return err
+		}
+	}
+	dropRest(conn, b.limit-time.Since(start), refusedBodyIdle, b.stop)
 	return err
 }
 

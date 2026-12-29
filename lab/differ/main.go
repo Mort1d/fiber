@@ -143,6 +143,7 @@ func main() {
 			s := servers[r.IntN(len(servers))]
 			var raw bytes.Buffer
 			label, last, big := s.name, false, false
+			var methods []string
 			want := 1 + r.IntN(3)
 			for range want {
 				name := names[r.IntN(len(names))]
@@ -200,12 +201,13 @@ func main() {
 					raw.Write(body)
 				}
 				big = big || len(body) > 262144
+				methods = append(methods, method)
 				label += fmt.Sprintf(" | %s /%s %s %q%s %d", method, name, version, strings.TrimSpace(conn), kind, len(body))
 				if last {
 					break
 				}
 			}
-			out[at] = fmt.Sprintf("%05d big=%v %s\n      => %s", i, big, label, talk(s.addr, s.tls, raw.Bytes(), last))
+			out[at] = fmt.Sprintf("%05d big=%v %s\n      => %s", i, big, label, talk(s.addr, s.tls, raw.Bytes(), last, methods))
 		})
 	}
 	wg.Wait()
@@ -215,7 +217,8 @@ func main() {
 }
 
 // talk sends raw while it reads all that comes back, and tells what that was and how the connection ended.
-func talk(addr string, secure bool, raw []byte, half bool) string {
+// methods are those of the requests in raw: a 2xx answer to CONNECT has no content.
+func talk(addr string, secure bool, raw []byte, half bool, methods []string) string {
 	conn, err := net.Dial("tcp4", addr)
 	if err != nil {
 		return "dial"
@@ -261,6 +264,12 @@ func talk(addr string, secure bool, raw []byte, half bool) string {
 		resp, err := http.ReadResponse(br, nil)
 		if err != nil {
 			return strings.Join(append(got, "bad answer"), ", ")
+		}
+		if resp.StatusCode >= 200 && len(methods) > 0 {
+			if methods[0] == "CONNECT" && resp.StatusCode < 300 {
+				resp.Body = http.NoBody
+			}
+			methods = methods[1:]
 		}
 		b, err := io.ReadAll(resp.Body)
 		text := string(b)

@@ -117,9 +117,10 @@ type App struct {
 	headerHook func(*fasthttp.RequestHeader) fasthttp.RequestConfig
 	// connStateHook is the ConnState callback hookConnState installed, as headerHook
 	connStateHook func(net.Conn, fasthttp.ConnState)
-	// bodyHook, expectHook and errorHook are the Handler, the ExpectHandler and the ErrorHandler hookRequestBody
-	// installed, as headerHook
+	// bodyHook, restHook, expectHook and errorHook are the Handlers, the ExpectHandler and the ErrorHandler
+	// hookRequestBody installed, as headerHook
 	bodyHook   fasthttp.RequestHandler
+	restHook   fasthttp.RequestHandler
 	expectHook func(*fasthttp.RequestCtx) int
 	errorHook  func(*fasthttp.RequestCtx, error)
 	// runs are the runs of Listen, Listener and the prefork processes that have not

@@ -1,223 +1,30 @@
-name: lab
+name: lab-bench
 on:
   push:
-    branches: ["lab/early-answer*"]
+    branches: ["lab/bench-layout*"]
 permissions:
   contents: read
-concurrency:
-  group: lab-${{ github.ref }}
-  cancel-in-progress: true
 env:
   BASE: 2d140ecb89bb66896f1acbd6dc21fad4f0695e3c # main
 defaults:
   run:
     shell: bash
 jobs:
-  clients:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, windows-latest, macos-15]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-        with: { fetch-depth: 0 }
-      - uses: actions/setup-go@v5
-        with: { go-version: 1.27.x, check-latest: true }
-      - uses: actions/setup-node@v4
-        with: { node-version: 22 }
-      - uses: actions/setup-python@v5
-        with: { python-version: "3.13" }
-      - name: Build the servers and clients
-        run: |
-          pip install -q requests httpx
-          mkdir -p lab/bin base && git archive $BASE | tar -x -C base
-          ext=$([ "$RUNNER_OS" = Windows ] && echo .exe || true)
-          for v in base fix; do
-            r=../..; [ $v = base ] && r=../../base
-            rm -f lab/srv/go.*; (cd lab/srv && go mod init lab/srv && go mod edit -require github.com/gofiber/fiber/v3@v3.8.0 -replace github.com/gofiber/fiber/v3=$r && go mod tidy && go build -o "../bin/srv-$v$ext" .)
-          done
-          (cd lab/goclient && go build -o "../bin/goclient$ext" main.go)
-          curl --version | head -1; node --version; python --version
-          google-chrome --version 2>/dev/null || true; firefox --version 2>/dev/null || true
-      - name: Uploads of 20 MiB that a handler has not read to their end, then the next request
-        run: python lab/matrix.py base,fix 401:20,400:20,413:20 10
-      - name: An upload of 100 KiB, after which the connection stays open
-        run: python lab/matrix.py base,fix 401:0.1 10
-      - name: Chunked uploads
-        run: python lab/matrix.py base,fix 401:20,400:20,413:20,401:0.1 10 curl-chunked,node-fetch-chunked,node-http-chunked,go-chunked,httpx-chunked,requests-chunked
-      - name: With MaxConnsPerIP, which wraps the connections
-        run: python lab/matrix.py base+perip,fix+perip 401:20 10
-      - name: Behind nginx
-        if: runner.os == 'Linux'
-        run: |
-          which nginx || sudo apt-get install -y -q nginx
-          nginx -v
-          python lab/matrix.py nginx-base,nginx-fix 401:20,413:20 10
-      - name: With 10 ms of delay each way
-        if: runner.os == 'Linux'
-        run: |
-          sudo tc qdisc add dev lo root netem delay 10ms
-          python lab/matrix.py base,fix 401:20 10
-          sudo tc qdisc del dev lo root
-  handlers:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, windows-latest]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-        with: { fetch-depth: 0 }
-      - uses: actions/setup-go@v5
-        with: { go-version: 1.27.x, check-latest: true }
-      - name: What a handler can do with the body, over raw connections
-        run: |
-          mkdir -p base && git archive $BASE | tar -x -C base
-          for p in a b c; do for v in base fix; do
-            r=../../..; [ $v = base ] && r=../../../base
-            d=lab/tmp/$p-$v; mkdir -p $d; cp lab/probes/$p.go.txt $d/main.go
-            (cd $d && go mod init lab/$p && go mod edit -require github.com/gofiber/fiber/v3@v3.8.0 -replace github.com/gofiber/fiber/v3=$r && go mod tidy && go build -o ../$p-$v.exe .) > /dev/null 2>&1
-            echo "== $v"; lab/tmp/$p-$v.exe 2>&1 | grep -v Info
-          done; done
-      - name: Random requests to main and to the fix
-        run: |
-          for v in base fix; do
-            r=../../..; [ $v = base ] && r=../../../base
-            d=lab/tmp/differ-$v; mkdir -p $d; cp lab/differ/main.go $d/main.go
-            (cd $d && go mod init lab/differ && go mod edit -require github.com/gofiber/fiber/v3@v3.8.0 -replace github.com/gofiber/fiber/v3=$r && go mod tidy && go build -o ../differ-$v.exe .) > /dev/null 2>&1
-          done
-          $(command -v python3 || command -v python) lab/differ/compare.py lab/tmp/differ-base.exe lab/tmp/differ-fix.exe
-      - name: How long the server holds a connection after it has read all of the request and the client stays silent, and which answers still get lost
-        run: |
-          for p in hold notcovered; do for v in base fix; do
-            r=../../..; [ $v = base ] && r=../../../base
-            d=lab/tmp/$p-$v; mkdir -p $d; cp lab/$p.go.txt $d/main.go
-            (cd $d && go mod init lab/$p && go mod edit -require github.com/gofiber/fiber/v3@v3.8.0 -replace github.com/gofiber/fiber/v3=$r && go mod tidy && go build -o ../$p-$v.exe .) > /dev/null 2>&1
-            echo "== $p, $v"; lab/tmp/$p-$v.exe 2>&1 | grep -v Info
-          done; done
-      - name: How long the server holds the connection
-        run: |
-          cd lab/limits && go mod init lab/limits && go mod edit -require github.com/gofiber/fiber/v3@v3.8.0 -replace github.com/gofiber/fiber/v3=../.. && go mod tidy && go run . | grep -v Info
-      - name: Clients that behave in different ways, and shutdowns at random moments
-        run: |
-          cd lab/stress && go mod init lab/stress && go mod edit -require github.com/gofiber/fiber/v3@v3.8.0 -replace github.com/gofiber/fiber/v3=../.. && go mod tidy
-          go run -race . 2>&1 | grep -v Info; exit ${PIPESTATUS[0]}
-  tests:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, windows-latest, macos-15]
-        go: [1.27.x]
-        include:
-          - { os: ubuntu-24.04, go: 1.26.x }
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@v4
-        with: { fetch-depth: 0 }
-      - uses: actions/setup-go@v5
-        with: { go-version: "${{ matrix.go }}", check-latest: true }
-      - name: The tests of the file, 20 times
-        run: go test . -race -count=20 -run 'Test_App_RequestBody_(EarlyAnswer|Refusal|DropRest|StreamHook)'
-      - name: The new tests without the fix
-        run: |
-          mkdir -p base && git archive $BASE | tar -x -C base
-          $(command -v python3 || command -v python) lab/cut.py
-          cd base && go vet . && for i in 1 2 3 4 5; do go test . -count=1 -run 'Test_App_RequestBody_(EarlyAnswer|Refusal|StreamHook)' 2>&1 | grep -E '^ *--- ' || true; done
-      - name: All tests of the project
-        run: rm -rf base lab && go run gotest.tools/gotestsum@latest -f pkgname --rerun-fails=2 --packages=./... -- -race -count=1 -shuffle=on
-  mutants:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with: { go-version: 1.27.x, check-latest: true }
-      - run: python3 lab/mutants/mutants.py; python3 lab/mutants/mutants.py -race
-  checks:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        run:
-          - make audit
-          - make generate
-          - make betteralign
-          - make format
-          - make lint
-          - npx --yes markdownlint-cli2 "docs/guide/error-handling.md" "docs/whats_new.md"
-    name: ${{ matrix.run }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with: { go-version: 1.27.x, check-latest: true }
-      - run: rm -rf lab .github/workflows/lab*.yml && git add -A && git -c user.name=lab -c user.email=lab@example.com commit -qm lab
-      - run: ${{ matrix.run }}
-      - name: Nothing changed
-        run: git diff --exit-code
   bench:
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 0 }
       - uses: actions/setup-go@v5
         with: { go-version: 1.27.x, check-latest: true }
-      - run: |
+      - name: Whole requests, each round with another random order of the functions in the binary
+        run: |
           mkdir -p base && git archive $BASE | tar -x -C base
           cp lab/bench/bench.txt zz_lab_test.go; cp lab/bench/bench.txt base/zz_lab_test.go
-          go test -c -o fix.test . && (cd base && go test -c -o ../base.test .)
           go install golang.org/x/perf/cmd/benchstat@latest
-          run() { (cd "$2" && "$OLDPWD/$1.test" -test.run xxx -test.benchmem -test.benchtime "$3" -test.skip _Parallel -test.bench "$4" >> "$OLDPWD/$1-$5.txt"); }
-          for i in 1 2 3 4 5 6 7 8 9 10; do
-            for v in "base base" "fix ."; do
-              run $v 500ms 'Benchmark_Lab_Serve' serve
-              run $v 100ms 'Benchmark_App|Benchmark_Router|Benchmark_Ctx_Body' project
-            done
+          for i in $(seq 1 20); do
+            (cd base && go test -c -ldflags=-randlayout=$i -o ../main.test .); go test -c -ldflags=-randlayout=$i -o fix.test .
+            for v in main fix; do ./$v.test -test.run xxx -test.benchmem -test.benchtime 300ms -test.bench 'Benchmark_Lab_Serve|Benchmark_Router_Handler$|Benchmark_Router_NotFound$' >> $v.txt; done
           done
-          echo "== whole requests"; ~/go/bin/benchstat main=base-serve.txt fix=fix-serve.txt
-          echo "== benchmarks of the project"; ~/go/bin/benchstat main=base-project.txt fix=fix-project.txt
-  modes:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-        with: { fetch-depth: 0 }
-      - uses: actions/setup-go@v5
-        with: { go-version: 1.27.x, check-latest: true }
-      - name: Prefork, a unix socket behind nginx, HTTP/2 in front of nginx
-        run: |
-          mkdir -p base bin && git archive $BASE | tar -x -C base; head -c 20971520 /dev/zero > big.bin
-          for v in base fix; do
-            r=../..; [ $v = base ] && r=../../base
-            rm -f lab/modes/go.*; (cd lab/modes && go mod init lab/modes && go mod edit -require github.com/gofiber/fiber/v3@v3.8.0 -replace github.com/gofiber/fiber/v3=$r && go mod tidy && go build -o ../../bin/srv-$v .)
-          done
-          (cd lab/goclient && go build -o ../../bin/goclient main.go)
-          which nginx || sudo apt-get install -y -q nginx
-          count() { for i in $(seq 1 20); do curl -s -o /dev/null -w '%{http_code}\n' "$@"; done | sort | uniq -c | tr '\n' ' '; echo; }
-          p=4100
-          for v in base fix; do
-            p=$((p+10)); bin/srv-$v 127.0.0.1:$p prefork > /dev/null 2>&1 & sleep 2
-            echo "$v, prefork, Go client: $(bin/goclient http://127.0.0.1:$p /401 20 20)"
-            s=/tmp/$v.sock; bin/srv-$v $s > /dev/null 2>&1 & sleep 1; chmod 777 $s
-            d=$(mktemp -d); echo "daemon off; pid $d/pid; error_log $d/err; events {} http { access_log off; client_body_temp_path $d/b; proxy_temp_path $d/p; fastcgi_temp_path $d/f; uwsgi_temp_path $d/u; scgi_temp_path $d/s; client_max_body_size 0; server { listen 127.0.0.1:$((p+1)); location / { proxy_pass http://unix:$s; } } server { listen 127.0.0.1:$((p+2)) http2; location / { proxy_pass http://127.0.0.1:$p; } } server { listen 127.0.0.1:$((p+3)); location / { proxy_http_version 1.1; proxy_request_buffering off; proxy_pass http://127.0.0.1:$p; } } }" > $d/c
-            nginx -p $d -c $d/c 2>/dev/null & sleep 1
-            echo "$v, nginx to a unix socket, curl: $(count -F file=@big.bin http://127.0.0.1:$((p+1))/401)"
-            echo "$v, HTTP/2 to nginx, curl: $(count --http2-prior-knowledge -F file=@big.bin http://127.0.0.1:$((p+2))/401)"
-            echo "$v, nginx that does not buffer the upload, curl: $(count -F file=@big.bin http://127.0.0.1:$((p+3))/401)"
-            echo "$v, the same, chunked: $(count -H 'Transfer-Encoding: chunked' --data-binary @big.bin http://127.0.0.1:$((p+3))/401)"
-          done
-  cspell:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with: { node-version: 22 }
-      - run: |
-          npm install --no-save --no-audit --no-fund cspell@9 $(grep -oE '@cspell/dict-[a-z0-9_-]+' .github/workflows/spell-check.yml | sort -u)
-          npx cspell lint --report typos --no-progress request_body.go request_body_test.go docs/guide/error-handling.md docs/whats_new.md
+          ~/go/bin/benchstat main=main.txt fix=fix.txt
